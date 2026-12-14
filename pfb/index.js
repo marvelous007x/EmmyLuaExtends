@@ -4,14 +4,26 @@ const vscode = require('vscode');
 const fs = require('fs');
 const path = require('path');
 
-const { scanDocument, classAt, normalizePfbPath, deriveUnityRoot, resolvePrefabFile } = require('./annotations');
+const {
+    scanDocument,
+    classAt,
+    classByReceiver,
+    insertionLineAfter,
+    classDeclarationLine,
+    normalizePfbPath,
+    deriveUnityRoot,
+    resolvePrefabFile,
+} = require('./annotations');
 const { parsePrefabFields } = require('./prefab');
 const { buildMetaIndex, membersOf, inferFieldType } = require('./metaTypes');
 
 const CONFIG_FILE_NAME = 'emmylua-extends.json';
 const DEFAULT_PREFAB_ROOT = '../GameClient/Assets/GameResources/UI';
 const DEFAULT_META_DIR_NAME = '_meta';
+const INSERT_METHODS_COMMAND = 'emmyluaExtends.insertPfbMethods';
 const SELF_RE = /(^|[^A-Za-z0-9_$.])self\.([A-Za-z_]\w*)?$/;
+// 类方法定义行：function <类>:<方法名>，补全 pfb 里绑定但当前文件没声明的方法。
+const METHOD_DEF_RE = /^\s*function\s+([A-Za-z_][\w.]*)\s*:\s*([A-Za-z_]\w*)?$/;
 // 任意 a.b.c. / a.b.c: 链路；链路上的字段名和成员名用来逐级推断类型。
 const CHAIN_RE = /((?:[A-Za-z_]\w*\.)+[A-Za-z_]\w*)[.:]([A-Za-z_]\w*)?$/;
 // F12 跳转用：光标在一个成员名上时，取它前面的接收者链路，如 `self.mGOShine:`。
@@ -149,7 +161,8 @@ function ensureCache(document) {
     return cache;
 }
 
-function getFields(docCache, config, rawPfbPath) {
+// 返回 { fields, methods, matched }，按 prefab 的 mtime 缓存。
+function getPrefabInfo(docCache, config, rawPfbPath) {
     if (!config.root) {
         warnOnce('noprefabroot', '没有找到 workspace，无法解析 prefab 路径');
         return null;
@@ -170,7 +183,7 @@ function getFields(docCache, config, rawPfbPath) {
 
     const hit = docCache.prefabs.get(fullPath);
     if (hit && hit.mtimeMs === stat.mtimeMs) {
-        return hit.fields;
+        return hit.info;
     }
 
     let text;
@@ -181,12 +194,12 @@ function getFields(docCache, config, rawPfbPath) {
         return null;
     }
 
-    const result = parsePrefabFields(text);
-    docCache.prefabs.set(fullPath, { mtimeMs: stat.mtimeMs, fields: result.fields });
-    if (!result.matched) {
+    const info = parsePrefabFields(text);
+    docCache.prefabs.set(fullPath, { mtimeMs: stat.mtimeMs, info });
+    if (!info.matched) {
         warnOnce('nomatch:' + fullPath, 'prefab 没有匹配到绑定规则：' + fullPath);
     }
-    return result.fields;
+    return info;
 }
 
 // meta 目录里的注解按 mtime/size 组合成戳，变了才重新解析。
@@ -408,12 +421,52 @@ function warm(document) {
         const docCache = ensureCache(document);
         for (const classInfo of docCache.scan.classes.values()) {
             if (classInfo.pfb) {
-                getFields(docCache, config, classInfo.pfb);
+                getPrefabInfo(docCache, config, classInfo.pfb);
             }
         }
     } catch (e) {
         logError(e);
     }
+}
+
+// function <类>:<方法名> 定义处：补全 prefab 节点名里绑定、当前文件还没声明的方法。
+function provideMethodNames(document, position, match) {
+    const config = readConfig(document);
+    if (!config.enabled) {
+        return undefined;
+    }
+
+    const docCache = ensureCache(document);
+    const classInfo = classByReceiver(docCache.scan, match[1]);
+    if (!classInfo || !classInfo.pfb) {
+        return undefined;
+    }
+
+    const info = getPrefabInfo(docCache, config, classInfo.pfb);
+    if (!info || info.methods.length === 0) {
+        return undefined;
+    }
+
+    const partial = match[2] || '';
+    const declared = docCache.scan.methods.get(classInfo.name);
+    const range = new vscode.Range(
+        position.line,
+        position.character - partial.length,
+        position.line,
+        position.character
+    );
+    const detail = 'pfb: ' + normalizePfbPath(classInfo.pfb);
+    const items = [];
+    for (const name of info.methods) {
+        if ((declared && declared.has(name)) || classInfo.fields.has(name)) {
+            continue;
+        }
+        const item = new vscode.CompletionItem(name, vscode.CompletionItemKind.Method);
+        item.range = range;
+        item.detail = detail;
+        items.push(item);
+    }
+    return items.length > 0 ? items : undefined;
 }
 
 function provideCompletionItems(document, position) {
@@ -423,6 +476,11 @@ function provideCompletionItems(document, position) {
         }
 
         const before = document.lineAt(position.line).text.slice(0, position.character);
+
+        const defMatch = METHOD_DEF_RE.exec(before);
+        if (defMatch) {
+            return provideMethodNames(document, position, defMatch);
+        }
 
         const chainMatch = CHAIN_RE.exec(before);
         if (chainMatch) {
@@ -451,8 +509,8 @@ function provideCompletionItems(document, position) {
             return undefined;
         }
 
-        const fields = getFields(docCache, config, classInfo.pfb);
-        if (!fields || fields.length === 0) {
+        const info = getPrefabInfo(docCache, config, classInfo.pfb);
+        if (!info || info.fields.length === 0) {
             return undefined;
         }
 
@@ -464,7 +522,7 @@ function provideCompletionItems(document, position) {
         );
         const detail = 'pfb: ' + normalizePfbPath(classInfo.pfb);
         const items = [];
-        for (const field of fields) {
+        for (const field of info.fields) {
             if (classInfo.fields.has(field)) {
                 continue;
             }
@@ -483,6 +541,79 @@ function provideCompletionItems(document, position) {
     }
 }
 
+// 直接插入所有缺失方法：光标在函数体内就退到该函数 end 之后，不再弹选择。
+async function insertPfbMethods() {
+    try {
+        const editor = vscode.window.activeTextEditor;
+        if (!editor || editor.document.languageId !== 'lua') {
+            return;
+        }
+
+        const document = editor.document;
+        const config = readConfig(document);
+        if (!config.enabled) {
+            return;
+        }
+
+        const docCache = ensureCache(document);
+        const scan = docCache.scan;
+        const cursorLine = editor.selection.active.line;
+
+        let classInfo = classAt(scan, cursorLine);
+        if (classInfo && !classInfo.pfb) {
+            vscode.window.showInformationMessage('当前类没有 --pfb: 注解');
+            return;
+        }
+        if (!classInfo) {
+            const candidates = Array.from(scan.classes.values()).filter((info) => info.pfb);
+            if (candidates.length === 0) {
+                vscode.window.showInformationMessage('当前文件没有 --pfb: 注解');
+                return;
+            }
+            const above = candidates.filter((info) => info.line <= cursorLine);
+            classInfo = above.length > 0 ? above[above.length - 1] : candidates[0];
+        }
+
+        const info = getPrefabInfo(docCache, config, classInfo.pfb);
+        if (!info || info.methods.length === 0) {
+            vscode.window.showInformationMessage('该 prefab 没有可插入的成员方法');
+            return;
+        }
+
+        const declared = scan.methods.get(classInfo.name);
+        const missing = info.methods.filter(
+            (name) => !(declared && declared.has(name)) && !classInfo.fields.has(name)
+        );
+        if (missing.length === 0) {
+            vscode.window.showInformationMessage('所有 pfb 方法都已声明');
+            return;
+        }
+
+        const lines = [];
+        for (let i = 0; i < document.lineCount; i++) {
+            lines.push(document.lineAt(i).text);
+        }
+        // 光标在类注解块里时，放到类声明行之后。
+        const declLine = classDeclarationLine(lines, classInfo.line);
+        const anchorLine = cursorLine >= classInfo.line && cursorLine < declLine ? declLine : cursorLine;
+        const insertLine = insertionLineAfter(lines, anchorLine);
+
+        const receiver = classInfo.receiver || classInfo.name;
+        const eol = document.eol === vscode.EndOfLine.CRLF ? '\r\n' : '\n';
+        const blocks = missing.map(
+            (name) => 'function ' + receiver + ':' + name + '()' + eol + 'end'
+        );
+        const text = blocks.join(eol + eol) + eol;
+        const lineText = document.lineAt(insertLine).text;
+        const lead = document.getText().length === 0 ? '' : (lineText.trim() === '' ? '' : eol) + eol;
+        const edit = new vscode.WorkspaceEdit();
+        edit.insert(document.uri, document.lineAt(insertLine).range.end, lead + text);
+        await vscode.workspace.applyEdit(edit);
+    } catch (e) {
+        logError(e);
+    }
+}
+
 function activate(context) {
     output = vscode.window.createOutputChannel('EmmyLua Prefab Fields');
 
@@ -492,6 +623,9 @@ function activate(context) {
     );
     disposables.push(
         vscode.languages.registerDefinitionProvider('lua', { provideDefinition })
+    );
+    disposables.push(
+        vscode.commands.registerCommand(INSERT_METHODS_COMMAND, insertPfbMethods)
     );
 
     disposables.push(

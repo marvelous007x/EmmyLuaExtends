@@ -1,9 +1,14 @@
 'use strict';
 
-// 从 Unity 文本 prefab 中提取 ---@field 需要的节点名。
-// 规则与 Assets/_Local/Editor/Tools/GameObjectMenu.cs 里的
+// 从 Unity 文本 prefab 中提取 ---@field 需要的节点名，以及节点名第二段绑定的成员方法。
+// 字段规则与 Assets/_Local/Editor/Tools/GameObjectMenu.cs 里的
 // LuaFields.GenerateLuaFields(GameObject go) 一致，只保留 fields，忽略 functions。
-// 不处理嵌套 prefab（PrefabInstance 里的节点不会出现在本文件）。
+// 方法名来自 LuaGo:InitObjects 里 BindFunction 的 funcname：
+//   uiname<分隔符>funcname<分隔符>sename
+// 嵌套 prefab 只补回它在当前 prefab 里被改名的根节点，内部节点仍然不处理。
+
+// 返回/关闭是框架标准回调，不作为可补全的成员方法。
+const IGNORED_METHODS = ['OnClickReturn', 'OnClickClose'];
 
 function unquoteYaml(value) {
     if (value.length >= 2 && value[0] === "'" && value[value.length - 1] === "'") {
@@ -19,6 +24,8 @@ function parsePrefabText(text) {
     const rects = new Map(); // RectTransform fileID -> { goId, fatherId }
     const children = new Map(); // RectTransform fileID -> [child RectTransform fileID]
     const goNames = new Map(); // GameObject fileID -> name
+    const instances = new Map(); // PrefabInstance fileID -> 在当前 prefab 里的改名
+    const strippedRects = new Map(); // stripped RectTransform fileID -> PrefabInstance fileID
 
     let type = 0;
     let id = 0;
@@ -27,11 +34,28 @@ function parsePrefabText(text) {
     let childIds = [];
     let inChildren = false;
     let isRect = false;
+    let isStrippedRect = false;
+    let instanceName = null;
+    let modProperty = null;
+    let modValue = null;
+
+    // m_Modifications 的每一项按 propertyPath + value 成对出现，遇到下一项或块结束才收尾。
+    function finishModification() {
+        if (modProperty === 'm_Name' && modValue) {
+            instanceName = modValue;
+        }
+        modProperty = null;
+        modValue = null;
+    }
 
     function flush() {
         if (isRect) {
             rects.set(id, { goId, fatherId });
             children.set(id, childIds);
+        }
+        if (type === 1001) {
+            finishModification();
+            instances.set(id, instanceName);
         }
     }
 
@@ -49,6 +73,10 @@ function parsePrefabText(text) {
             childIds = [];
             inChildren = false;
             isRect = type === 224 && !/\bstripped\b/.test(line);
+            isStrippedRect = type === 224 && /\bstripped\b/.test(line);
+            instanceName = null;
+            modProperty = null;
+            modValue = null;
             continue;
         }
 
@@ -56,6 +84,31 @@ function parsePrefabText(text) {
             const m = /^  m_Name:\s?(.*)$/.exec(line);
             if (m) {
                 goNames.set(id, unquoteYaml(m[1]));
+            }
+            continue;
+        }
+
+        if (type === 1001) {
+            if (/^\s*-\s+target:/.test(line)) {
+                finishModification();
+                continue;
+            }
+            let m = /^\s*propertyPath:\s*(.+?)\s*$/.exec(line);
+            if (m) {
+                modProperty = m[1];
+                continue;
+            }
+            m = /^\s*value:\s?(.*)$/.exec(line);
+            if (m) {
+                modValue = unquoteYaml(m[1]);
+            }
+            continue;
+        }
+
+        if (isStrippedRect) {
+            const m = /^\s*m_PrefabInstance:\s*\{fileID: (\d+)\}/.exec(line);
+            if (m) {
+                strippedRects.set(id, Number(m[1]));
             }
             continue;
         }
@@ -90,11 +143,12 @@ function parsePrefabText(text) {
     }
 
     flush();
-    return { rects, children, goNames };
+    return { rects, children, goNames, instances, strippedRects };
 }
 
 // 按 GetComponentsInChildren 的顺序（深度优先、根节点在前）列出节点名。
-function orderedRectNames({ rects, children, goNames }) {
+// 嵌套 prefab 的根在这里是 stripped RectTransform，只能取它在当前 prefab 里的改名。
+function orderedRectNames({ rects, children, goNames, instances, strippedRects }) {
     const roots = [];
     for (const rectId of rects.keys()) {
         const rect = rects.get(rectId);
@@ -105,6 +159,16 @@ function orderedRectNames({ rects, children, goNames }) {
 
     const out = [];
     const visited = new Set();
+    const emittedInstances = new Set();
+    const emitInstanceName = (instanceId) => {
+        const name = instances.get(instanceId);
+        if (!name || emittedInstances.has(instanceId)) {
+            return;
+        }
+        emittedInstances.add(instanceId);
+        out.push(name);
+    };
+
     const visit = (rectId) => {
         if (visited.has(rectId)) {
             return;
@@ -120,6 +184,8 @@ function orderedRectNames({ rects, children, goNames }) {
         for (const childId of children.get(rectId) || []) {
             if (rects.has(childId)) {
                 visit(childId);
+            } else if (strippedRects.has(childId)) {
+                emitInstanceName(strippedRects.get(childId));
             }
         }
     };
@@ -131,11 +197,16 @@ function orderedRectNames({ rects, children, goNames }) {
     for (const rectId of rects.keys()) {
         visit(rectId);
     }
+    // 没挂进 m_Children 的嵌套 prefab 实例，按文档顺序补上改名。
+    for (const instanceId of instances.keys()) {
+        emitInstanceName(instanceId);
+    }
     return out;
 }
 
 function extractFields(names) {
     const fields = [];
+    const methods = [];
     let matched = false;
     let separator = ' ';
     let start = '';
@@ -158,14 +229,20 @@ function extractFields(names) {
         }
 
         if (matched) {
-            const first = name.split(separator)[0];
+            const parts = name.split(separator);
+            const first = parts[0];
             if (first.startsWith(start) && !fields.includes(first)) {
                 fields.push(first);
+            }
+            // 与字段同一套分隔符，第二段是 funcname；sename 和匹配前缀之前的节点都不管。
+            const funcname = parts[1];
+            if (funcname && !IGNORED_METHODS.includes(funcname) && !methods.includes(funcname)) {
+                methods.push(funcname);
             }
         }
     }
 
-    return { fields, matched };
+    return { fields, methods, matched };
 }
 
 function parsePrefabFields(text) {

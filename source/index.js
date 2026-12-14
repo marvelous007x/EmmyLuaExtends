@@ -200,8 +200,8 @@ function activate() {
         vscode.workspace.onDidChangeTextDocument((e) => {
             metaCache.delete(e.document.uri.toString());
         }),
-        vscode.workspace.onDidCloseTextDocument((e) => {
-            metaCache.delete(e.document.uri.toString());
+        vscode.workspace.onDidCloseTextDocument((document) => {
+            metaCache.delete(document.uri.toString());
         })
     );
 

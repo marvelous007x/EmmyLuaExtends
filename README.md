@@ -3,7 +3,7 @@
 配合 [`tangzx.emmylua`](https://marketplace.visualstudio.com/items?itemName=tangzx.emmylua) 使用的增强扩展，提供两项功能：
 
 1. **F12 源文件跳转**：定义落在 `_meta` 注解里时，自动跳到 `--source:` 标注的源文件。
-2. **pfb 字段与成员补全**：根据 prefab 生成 `self.` 字段，并按字段名推断组件类型、补全成员。仅适用于本项目的约定，其他项目不要启用。
+2. **pfb 字段、成员与方法补全**：根据 prefab 生成 `self.` 字段，按字段名推断组件类型、补全成员；按节点名里的第二段补全成员方法，并支持批量插入缺失方法。仅适用于本项目的约定，其他项目不要启用。
 
 扩展不能脱离 EmmyLua 单独工作：`.lua` 语言识别和原生定义结果都由 EmmyLua 提供。
 
@@ -42,6 +42,14 @@ function ChatManager:InitEmojiTask() end
 - 支持的源文件写法：`function X:Name(...)`、`function X.Name(...)`、`X.Name = function`、`X["Name"] = function`、`function Name(...)`、`Name = function`；`---@field` 按 `self.Name =` 匹配；类/变量按 `Name =` 匹配（允许前置 `local`）。
 - meta 解析结果按文件缓存，改动或关闭文件时失效。
 
+## Ctrl+P 排除 meta 文件
+
+扩展通过 `package.json` 的 `contributes.configurationDefaults` 把 `**/_meta`、`**/_meta/**` 合并进 VS Code 的 `search.exclude`，`_meta` 下的注解文件不会再出现在 Ctrl+P 的结果里。
+
+- 只影响搜索和 Ctrl+P，资源管理器里仍然可见。
+- 这是默认值，和已有的 `search.exclude` 合并；需要找回时把对应项设为 `false`，或在搜索框用 `!` 例外。
+- 只覆盖默认目录名。`metaDirName` 改成其他名字时，需要自己在 `search.exclude` 里加上对应路径。
+
 ## pfb 字段补全（仅当前项目）
 
 在 `---@class` 下方加一行 `--pfb: <path>`，`self.` 补全里就会出现对应 prefab 的字段。
@@ -56,8 +64,8 @@ local DressingRoomWindowA = class("DressingRoomWindowA", LuaClass.LuaWindowBase)
 - `path` 支持两种写法，均可带 `.prefab` 后缀：
   - 相对 `prefabRoot`：`IllustrationsA/DressingRoomWindow`
   - Unity 资源路径：`Assets/GameResources/UI/IllustrationsA/DressingRoomWindow.prefab`
-- 解析规则与 `LuaFields.GenerateLuaFields(GameObject go)` 一致，只取 `fields`，忽略 `functions`。
-- 不处理嵌套 prefab（`PrefabInstance` 内的节点不会出现在结果里）。
+- 字段解析规则与 `LuaFields.GenerateLuaFields(GameObject go)` 一致，只取 `fields`，忽略 `functions`。
+- 嵌套 prefab 只补回它在当前 prefab 里被改名的根节点；嵌套 prefab 内部的节点仍然不处理。
 - prefab 文件不存在时弹错误提示，同时写入输出面板。
 - 补全项右侧显示推断出的组件类型，推断不出时显示 prefab 路径。
 - 只缓存当前激活的文件；prefab 修改后按 mtime 重新解析。
@@ -100,6 +108,15 @@ t.mGO:                 -- RectTransform 的方法，含 SetLocalPosition
 - F12 在链路成员上按推断出的类型跳到 meta 注解行（如 `self.mGOShine:SetLocalPosition`），不需要给字段写 `---@field`；CS.* 没有 C# 源文件，跳转目标是 meta。
 - meta 索引按文件 mtime/size 缓存，注解改动后自动重建。
 
+### 方法补全与插入
+
+节点名按 `LuaGo:InitObjects` 的规则拆成 `uiname<分隔符>funcname<分隔符>sename`，第二段 `funcname` 是绑定到类上的成员方法。分隔符由字段前缀推断：`m` → `:`、`_m` → `.`、`gm` → `;`；`sename` 不处理，字段前缀匹配之前的节点也不处理。
+
+- `OnClickReturn`、`OnClickClose` 是框架标准回调，不作为候选。
+- 在 `function <类>:` 处补全该 prefab 里绑定、当前文件还没声明的方法；当前文件已有定义或已写 `---@field` 的不再出现。
+- 命令 `Lua: 插入缺失的 pfb 方法`（`emmyluaExtends.insertPfbMethods`）：一次插入所有缺失方法，不弹选择。插入位置在光标之后：光标在函数体内时放到该函数 `end` 之后，光标在类注解块里时放到类声明之后；插入使用类实际的声明接收者，例如 `local W = class(...)` 会插 `function W:...`。
+- 去重只看当前文件，不处理跨文件定义。
+
 ## 配置
 
 扩展没有 VS Code 配置项，所有设置写在 workspace 的 `.vscode/emmylua-extends.json`：
@@ -132,9 +149,9 @@ t.mGO:                 -- RectTransform 的方法，含 SetLocalPosition
 
 ## 文件
 
-- `pfb/index.js`：VS Code 集成、缓存、补全注册。
-- `pfb/annotations.js`：扫描 `---@class` / `--pfb:`，定位光标所在类。
-- `pfb/prefab.js`：纯函数，prefab 文本 → fields。
+- `pfb/index.js`：VS Code 集成、缓存、补全和插入命令注册。
+- `pfb/annotations.js`：扫描 `---@class` / `--pfb:` / 类方法，定位类和接收者。
+- `pfb/prefab.js`：纯函数，prefab 文本 → 字段和方法。
 - `pfb/metaTypes.js`：纯函数，字段名 → 组件类型，并建立 meta 成员索引。
 - `source/index.js`：F12 转跳与回退逻辑。
 - `source/meta.js`：meta 文件解析与源码符号匹配。

@@ -48,6 +48,7 @@ function scanDocument(text) {
                 pfb: null,
                 fields: new Set(),
                 line: i,
+                receiver: null,
             };
             classes.set(name, current);
             continue;
@@ -84,16 +85,39 @@ function scanDocument(text) {
                 }
             }
             receiverToClass.set(declMatch[1], current.name);
+            current.receiver = declMatch[1];
         } else {
             const assignMatch = ASSIGN_RE.exec(line);
             if (assignMatch) {
                 receiverToClass.set(assignMatch[1], current.name);
+                current.receiver = assignMatch[1];
             }
         }
         current = null;
     }
 
-    return { lines, classes, receiverToClass };
+    // 第二遍收集当前文件里已定义的类方法，供 pfb 方法补全去重。
+    // 项目里只有 `function Class:Name()` 这种定义，`Class.Name = function()` 不处理。
+    const methods = new Map(); // 类名 -> Set(方法名)
+    for (const line of lines) {
+        const m = FUNC_RE.exec(line);
+        if (!m) {
+            continue;
+        }
+        const receiver = m[1];
+        const className = classes.has(receiver) ? receiver : receiverToClass.get(receiver);
+        if (!className || !classes.has(className)) {
+            continue;
+        }
+        let names = methods.get(className);
+        if (!names) {
+            names = new Set();
+            methods.set(className, names);
+        }
+        names.add(m[2]);
+    }
+
+    return { lines, classes, receiverToClass, methods };
 }
 
 function indentOf(text) {
@@ -121,8 +145,7 @@ function findReceiver(lines, line) {
     return null;
 }
 
-function classAt(scan, line) {
-    const receiver = findReceiver(scan.lines, line);
+function classByReceiver(scan, receiver) {
     if (!receiver) {
         return null;
     }
@@ -134,6 +157,74 @@ function classAt(scan, line) {
         return scan.classes.get(className);
     }
     return null;
+}
+
+function classAt(scan, line) {
+    return classByReceiver(scan, findReceiver(scan.lines, line));
+}
+
+const BLOCK_WORD_RE = /\b(function|if|do|repeat|end|until)\b/g;
+
+// 去掉行注释和引号字符串，避免里面的关键字影响块深度判断。
+function stripLuaLine(line) {
+    let out = '';
+    let quote = null;
+    for (let i = 0; i < line.length; i++) {
+        const ch = line[i];
+        if (quote) {
+            if (ch === '\\') {
+                i++;
+            } else if (ch === quote) {
+                quote = null;
+            }
+            continue;
+        }
+        if (ch === '"' || ch === "'") {
+            quote = ch;
+            continue;
+        }
+        if (ch === '-' && line[i + 1] === '-') {
+            break;
+        }
+        out += ch;
+    }
+    return out;
+}
+
+function blockDelta(line) {
+    let delta = 0;
+    for (const m of stripLuaLine(line).matchAll(BLOCK_WORD_RE)) {
+        delta += m[1] === 'end' || m[1] === 'until' ? -1 : 1;
+    }
+    return delta;
+}
+
+// 从 cursorLine 往后找能放顶层方法定义的行：在块内就退到块结束行，否则用当前行。
+function insertionLineAfter(lines, cursorLine) {
+    let depth = 0;
+    for (let i = 0; i <= cursorLine && i < lines.length; i++) {
+        depth += blockDelta(lines[i]);
+    }
+    if (depth > 0) {
+        for (let i = cursorLine + 1; i < lines.length; i++) {
+            depth += blockDelta(lines[i]);
+            if (depth <= 0) {
+                return i;
+            }
+        }
+        return lines.length - 1;
+    }
+    return cursorLine;
+}
+
+// ---@class 注解块之后的第一行代码，也就是类的声明行。
+function classDeclarationLine(lines, classLine) {
+    for (let i = classLine + 1; i < lines.length; i++) {
+        if (!/^\s*(?:---@|--|$)/.test(lines[i])) {
+            return i;
+        }
+    }
+    return classLine;
 }
 
 function normalizePfbPath(raw) {
@@ -180,6 +271,10 @@ function resolvePrefabFile(config, raw) {
 module.exports = {
     scanDocument,
     classAt,
+    classByReceiver,
+    blockDelta,
+    insertionLineAfter,
+    classDeclarationLine,
     normalizePfbPath,
     deriveUnityRoot,
     resolvePrefabFile,
